@@ -33,22 +33,77 @@ The store is safe for concurrent calls. Message text lives only inside this proc
 
 from __future__ import annotations
 
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from threading import Lock
 
-from schemas import Severity, WindowMessage
+from schemas import (
+    ESCALATION_WINDOW_SECONDS,
+    MAX_MESSAGES,
+    WINDOW_TTL_SECONDS,
+    Severity,
+    WindowMessage,
+)
+
+_WINDOW_TTL = timedelta(seconds=WINDOW_TTL_SECONDS)
+_ESCALATION_WINDOW = timedelta(seconds=ESCALATION_WINDOW_SECONDS)
+
+
+@dataclass
+class _Assessment:
+    """Pattern outcome kept for escalation counting. No message text."""
+
+    severity: Severity
+    risk_score: float
+    recorded_at: datetime
+
+
+@dataclass
+class _Conversation:
+    last_activity: datetime
+    messages: list[WindowMessage] = field(default_factory=list)
+    assessments: list[_Assessment] = field(default_factory=list)
 
 
 class MemoryStore:
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._conversations: dict[str, _Conversation] = {}
+
     def purge_expired(self, now: datetime | None = None) -> None:
-        raise NotImplementedError
+        moment = self._require_utc(now)
+        with self._lock:
+            self._purge_expired(moment)
 
     def append_message(
         self, conversation_id: str, text: str, now: datetime | None = None
     ) -> list[WindowMessage]:
-        raise NotImplementedError
+        moment = self._require_utc(now)
+        with self._lock:
+            self._purge_expired(moment)
+            conversation = self._conversations.get(conversation_id)
+            if conversation is None:
+                conversation = _Conversation(last_activity=moment)
+                self._conversations[conversation_id] = conversation
+            conversation.messages.append(WindowMessage(text=text, recorded_at=moment))
+            if len(conversation.messages) > MAX_MESSAGES:
+                del conversation.messages[: len(conversation.messages) - MAX_MESSAGES]
+            conversation.last_activity = moment
+            return [message.model_copy() for message in conversation.messages]
 
     def low_outcomes_within(self, conversation_id: str, now: datetime | None = None) -> int:
-        raise NotImplementedError
+        moment = self._require_utc(now)
+        with self._lock:
+            self._purge_expired(moment)
+            conversation = self._conversations.get(conversation_id)
+            if conversation is None:
+                return 0
+            return sum(
+                1
+                for assessment in conversation.assessments
+                if assessment.severity == Severity.LOW
+                and moment - assessment.recorded_at < _ESCALATION_WINDOW
+            )
 
     def record_assessment(
         self,
@@ -57,7 +112,41 @@ class MemoryStore:
         risk_score: float,
         now: datetime | None = None,
     ) -> None:
-        raise NotImplementedError
+        moment = self._require_utc(now)
+        with self._lock:
+            self._purge_expired(moment)
+            conversation = self._conversations.get(conversation_id)
+            if conversation is None:
+                conversation = _Conversation(last_activity=moment)
+                self._conversations[conversation_id] = conversation
+            conversation.assessments.append(
+                _Assessment(severity=severity, risk_score=risk_score, recorded_at=moment)
+            )
+            conversation.last_activity = moment
 
     def reset(self, conversation_id: str | None = None) -> int:
-        raise NotImplementedError
+        with self._lock:
+            if conversation_id is None:
+                removed = len(self._conversations)
+                self._conversations.clear()
+                return removed
+            if conversation_id not in self._conversations:
+                return 0
+            del self._conversations[conversation_id]
+            return 1
+
+    def _require_utc(self, now: datetime | None) -> datetime:
+        if now is None:
+            return datetime.now(timezone.utc)
+        if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+            raise ValueError("now must be timezone-aware UTC")
+        return now.astimezone(timezone.utc)
+
+    def _purge_expired(self, now: datetime) -> None:
+        expired = [
+            conversation_id
+            for conversation_id, conversation in self._conversations.items()
+            if now - conversation.last_activity >= _WINDOW_TTL
+        ]
+        for conversation_id in expired:
+            del self._conversations[conversation_id]
