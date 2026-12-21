@@ -23,6 +23,7 @@ def test_redaction_tokens_are_names_only():
         "LOCATION",
     ]
     assert extract_redaction_tokens("no tokens here") == []
+    assert extract_redaction_tokens("see you [MEET_AFTER_SCHOOL] at [PHONE]") == ["PHONE"]
 
 
 def test_redaction_proof_rejects_stored_text():

@@ -16,6 +16,21 @@ LOW_THRESHOLD = 0.4
 HIGH_THRESHOLD = 0.8
 HOTLINES = ["105", "1201", "100", "101"]
 MODEL_NAME = "gpt-4o-mini"
+ALLOWED_REDACTION_TOKENS = frozenset(
+    {
+        "PHONE",
+        "EMAIL",
+        "NAME",
+        "PERSON",
+        "LOCATION",
+        "ADDRESS",
+        "URL",
+        "ID",
+        "SCHOOL",
+        "AGE",
+        "DATE",
+    }
+)
 
 _REDACTION_TOKEN = re.compile(r"\[([A-Z][A-Z0-9_]*)\]")
 
@@ -50,10 +65,13 @@ def severity_from_score(score: float) -> Severity:
 
 
 def extract_redaction_tokens(text: str) -> list[str]:
-    """Return unique redaction-token names in order, such as PHONE. Never returns the surrounding text."""
+    """Return unique allow-listed redaction-token names in order, such as PHONE.
+
+    Bracketed words outside the allow-list are ignored, so chat text cannot be copied into telemetry.
+    """
     found: list[str] = []
     for name in _REDACTION_TOKEN.findall(text):
-        if name not in found:
+        if name in ALLOWED_REDACTION_TOKENS and name not in found:
             found.append(name)
     return found
 

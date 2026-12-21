@@ -111,6 +111,15 @@ def test_naive_now_raises():
     assert store.snapshot().timeline == []
 
 
+def test_unknown_token_names_are_dropped():
+    store = TelemetryStore()
+    _record(store, redaction_tokens=["PHONE", "MEET_AFTER_SCHOOL"])
+    snap = store.snapshot()
+    assert snap.timeline[0].redaction_tokens == ["PHONE"]
+    assert snap.redaction_proof[0].tokens_observed == ["PHONE"]
+    assert "MEET_AFTER_SCHOOL" not in snap.model_dump_json()
+
+
 def test_sentence_like_tokens_raise():
     store = TelemetryStore()
     for token in ("hello there", "call me", 12):

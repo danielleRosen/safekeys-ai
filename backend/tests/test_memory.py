@@ -181,6 +181,49 @@ def test_two_threads_appending_different_conversations_keep_every_message():
     assert [message.text for message in right] == [f"right-{index}" for index in range(21, 30)] + ["right-tail"]
 
 
+def test_append_and_assess_returns_distinct_prior_counts_under_contention():
+    store = MemoryStore()
+    store.record_assessment("c", Severity.LOW, 0.1, T0)
+    barrier = Barrier(2)
+    priors: list[int] = []
+    failures: list[BaseException] = []
+
+    def commit(text: str) -> None:
+        try:
+            barrier.wait(timeout=5)
+            prior, _trimmed = store.append_and_assess(
+                "c", text, Severity.LOW, 0.2, T0 + timedelta(seconds=1)
+            )
+            priors.append(prior)
+        except BaseException as exc:  # noqa: BLE001 - report any thread failure
+            failures.append(exc)
+
+    threads = [Thread(target=commit, args=("one",)), Thread(target=commit, args=("two",))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert failures == []
+    assert sorted(priors) == [1, 2]
+
+
+def test_rollback_removes_the_turn_and_restores_a_trimmed_message():
+    store = MemoryStore()
+    for index in range(MAX_MESSAGES):
+        store.append_message("c", f"m{index}", T0 + timedelta(seconds=index))
+    moment = T0 + timedelta(seconds=MAX_MESSAGES)
+    prior, trimmed = store.append_and_assess("c", "newest", Severity.LOW, 0.2, moment)
+    assert prior == 0
+    assert trimmed is not None
+    assert trimmed.text == "m0"
+    assert store.low_outcomes_within("c", moment) == 1
+
+    store.rollback_turn("c", "newest", Severity.LOW, moment, trimmed)
+    assert store.message_texts("c", moment) == [f"m{index}" for index in range(MAX_MESSAGES)]
+    assert store.low_outcomes_within("c", moment) == 0
+
+
 def test_empty_text_is_stored_when_the_caller_sends_it():
     store = MemoryStore()
     window = store.append_message("c", "", T0)

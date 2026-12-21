@@ -29,6 +29,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from schemas import (
+    ALLOWED_REDACTION_TOKENS,
     RedactionProof,
     Severity,
     TelemetryResponse,
@@ -57,8 +58,9 @@ def _normalize_tokens(redaction_tokens: list[str]) -> list[str]:
     for token in redaction_tokens:
         if not isinstance(token, str) or _TOKEN_NAME.fullmatch(token) is None:
             raise ValueError("redaction token must match ^[A-Z][A-Z0-9_]*$")
-        if token not in seen:
-            seen.append(token)
+        if token not in ALLOWED_REDACTION_TOKENS or token in seen:
+            continue
+        seen.append(token)
     return seen
 
 

@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
+from threading import Barrier, Thread
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agents import configure_runners
@@ -160,6 +162,163 @@ def test_window_expires_after_fifteen_minutes():
         clock.moment = T0 + timedelta(seconds=WINDOW_TTL_SECONDS)
         client.post("/analyze", json={"conversation_id": "c1", "text": "חדשה"})
     assert seen[-1] == ["חדשה"]
+
+
+def _runners(pattern):
+    def copilot(messages: list[str], assessment: PatternAssessment) -> list[str]:
+        return ["אפשר לדבר על זה?", "בוא נעצור רגע", "אני פה אם תרצה"]
+
+    def guardian(messages: list[str], assessment: PatternAssessment) -> GuardianAlert:
+        return GuardianAlert(emergency=True, hotlines=list(HOTLINES))
+
+    configure_runners(pattern, copilot, guardian)
+
+
+def test_failed_analysis_does_not_keep_the_message():
+    seen: list[list[str]] = []
+    attempts = {"n": 0}
+
+    def pattern(messages: list[str]) -> PatternAssessment:
+        seen.append(list(messages))
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("pattern failed")
+        return PatternAssessment(
+            severity=Severity.LOW, risk_score=0.1, threat_category=ThreatCategory.NONE
+        )
+
+    _runners(pattern)
+    client, _memory = _client()
+    with client:
+        with pytest.raises(RuntimeError, match="pattern failed"):
+            client.post("/analyze", json={"conversation_id": "c1", "text": "נכשלה"})
+        response = client.post("/analyze", json={"conversation_id": "c1", "text": "הבאה"})
+    assert response.status_code == 200
+    assert seen[-1] == ["הבאה"]
+
+
+def test_escalation_copilot_failure_does_not_keep_the_message():
+    seen: list[list[str]] = []
+
+    def pattern(messages: list[str]) -> PatternAssessment:
+        seen.append(list(messages))
+        return PatternAssessment(
+            severity=Severity.LOW, risk_score=0.2, threat_category=ThreatCategory.BULLYING
+        )
+
+    def copilot(messages: list[str], assessment: PatternAssessment) -> list[str]:
+        if "שלישית" in messages:
+            raise RuntimeError("copilot failed")
+        return ["אפשר לדבר על זה?", "בוא נעצור רגע", "אני פה אם תרצה"]
+
+    def guardian(messages: list[str], assessment: PatternAssessment) -> GuardianAlert:
+        return GuardianAlert(emergency=False, hotlines=[])
+
+    configure_runners(pattern, copilot, guardian)
+    clock = Clock(T0)
+    client, _memory = _client(clock)
+    with client:
+        client.post("/analyze", json={"conversation_id": "c1", "text": "אחת"})
+        clock.moment = T0 + timedelta(minutes=1)
+        client.post("/analyze", json={"conversation_id": "c1", "text": "שתיים"})
+        clock.moment = T0 + timedelta(minutes=2)
+        with pytest.raises(RuntimeError, match="copilot failed"):
+            client.post("/analyze", json={"conversation_id": "c1", "text": "שלישית"})
+        clock.moment = T0 + timedelta(minutes=3)
+        client.post("/analyze", json={"conversation_id": "c1", "text": "רביעית"})
+    assert seen[-1] == ["אחת", "שתיים", "רביעית"]
+
+
+def test_high_copilot_error_still_returns_hotlines():
+    seen: list[list[str]] = []
+
+    def pattern(messages: list[str]) -> PatternAssessment:
+        seen.append(list(messages))
+        return PatternAssessment(
+            severity=Severity.HIGH, risk_score=0.93, threat_category=ThreatCategory.THREAT
+        )
+
+    def copilot(messages: list[str], assessment: PatternAssessment) -> list[str]:
+        raise RuntimeError("copilot failed")
+
+    def guardian(messages: list[str], assessment: PatternAssessment) -> GuardianAlert:
+        return GuardianAlert(emergency=True, hotlines=list(HOTLINES))
+
+    configure_runners(pattern, copilot, guardian)
+    client, _memory = _client()
+    with client:
+        response = client.post("/analyze", json={"conversation_id": "c1", "text": "דחוף"})
+        client.post("/analyze", json={"conversation_id": "c1", "text": "המשך"})
+    body = response.json()
+    assert response.status_code == 200
+    assert body["emergency"] is True
+    assert body["hotlines"] == HOTLINES
+    assert body["suggested_responses"] == []
+    assert seen[-1] == ["דחוף", "המשך"]
+
+
+def test_overlapping_lows_escalate_one_of_the_pair():
+    barrier = Barrier(2)
+    armed = {"on": False}
+
+    def pattern(messages: list[str]) -> PatternAssessment:
+        if armed["on"]:
+            barrier.wait(timeout=5)
+        return PatternAssessment(
+            severity=Severity.LOW, risk_score=0.2, threat_category=ThreatCategory.BULLYING
+        )
+
+    _runners(pattern)
+    client, _memory = _client()
+    results: list[bool] = []
+    failures: list[BaseException] = []
+
+    def hit(text: str) -> None:
+        try:
+            response = client.post("/analyze", json={"conversation_id": "c1", "text": text})
+            results.append(response.json()["escalation"])
+        except BaseException as exc:  # noqa: BLE001 - report any thread failure
+            failures.append(exc)
+
+    with client:
+        client.post("/analyze", json={"conversation_id": "c1", "text": "ראשון"})
+        armed["on"] = True
+        threads = [Thread(target=hit, args=("שני",)), Thread(target=hit, args=("שלישי",))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+    assert failures == []
+    assert sorted(results) == [False, True]
+
+
+def test_configured_runners_stay_when_api_key_is_present(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+
+    def forbid_production_runners(api_key=None):
+        raise AssertionError("production runners replaced the test doubles")
+
+    monkeypatch.setattr("main.build_production_runners", forbid_production_runners)
+    seen = _install(lambda text: (0.1, ThreatCategory.NONE))
+    client, _memory = _client()
+    with client:
+        response = client.post("/analyze", json={"conversation_id": "c1", "text": "שלום"})
+    assert response.status_code == 200
+    assert seen == [["שלום"]]
+
+
+def test_unknown_redaction_phrase_is_not_in_telemetry():
+    _install(lambda text: (0.1, ThreatCategory.NONE))
+    client, _memory = _client()
+    with client:
+        client.post(
+            "/analyze",
+            json={"conversation_id": "c1", "text": "ניפגש [MEET_AFTER_SCHOOL] ב [PHONE]"},
+        )
+        telemetry = client.get("/telemetry")
+    snap = telemetry.json()
+    assert snap["redaction_proof"][0]["tokens_observed"] == ["PHONE"]
+    assert "MEET_AFTER_SCHOOL" not in telemetry.text
 
 
 def test_docs_are_available():
