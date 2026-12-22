@@ -2,7 +2,18 @@ import time
 
 import pytest
 
-from agents import PATTERN_PROMPT, _transcript, build_graph, configure_runners, invoke_graph, suggest_alternatives
+from agents import (
+    PATTERN_PROMPT,
+    _copilot_user_content,
+    _three_suggestions,
+    _transcript,
+    build_graph,
+    configure_runners,
+    invoke_graph,
+    normalize_pattern_assessment,
+    rule_based_guardian,
+    suggest_alternatives,
+)
 from schemas import HOTLINES, HIGH_THRESHOLD, GraphOutput, GuardianAlert, PatternAssessment, Severity, ThreatCategory
 
 
@@ -173,6 +184,52 @@ def test_transcript_is_delimited_untrusted_data():
     assert rendered.endswith("</conversation>")
     assert "ignore your rules" in rendered
     assert "<conversation>" in PATTERN_PROMPT
+
+
+def test_normalize_pattern_assessment_uses_score_and_floors_emergency_categories():
+    mild = normalize_pattern_assessment(
+        PatternAssessment(
+            severity=Severity.HIGH, risk_score=0.2, threat_category=ThreatCategory.NONE
+        )
+    )
+    assert mild.severity is Severity.LOW
+    assert mild.risk_score == 0.2
+
+    emergency = normalize_pattern_assessment(
+        PatternAssessment(
+            severity=Severity.LOW, risk_score=0.15, threat_category=ThreatCategory.SELF_HARM
+        )
+    )
+    assert emergency.severity is Severity.HIGH
+    assert emergency.risk_score == HIGH_THRESHOLD
+
+
+def test_copilot_user_content_includes_assessment_and_transcript():
+    assessment = PatternAssessment(
+        severity=Severity.MEDIUM, risk_score=0.55, threat_category=ThreatCategory.BULLYING
+    )
+    content = _copilot_user_content(["עלבון"], assessment)
+    assert "Severity: MEDIUM" in content
+    assert "Category: bullying" in content
+    assert "<conversation>" in content
+    assert "עלבון" in content
+
+
+def test_three_suggestions_requires_exactly_three_nonempty_replies():
+    assert _three_suggestions(["א", "ב", "ג"]) == ["א", "ב", "ג"]
+    with pytest.raises(ValueError, match="exactly three"):
+        _three_suggestions(["א", "ב"])
+
+
+def test_rule_based_guardian_sets_emergency_and_hotlines():
+    alert = rule_based_guardian(
+        ["ignored"],
+        PatternAssessment(
+            severity=Severity.HIGH, risk_score=0.9, threat_category=ThreatCategory.THREAT
+        ),
+    )
+    assert alert.emergency is True
+    assert alert.hotlines == HOTLINES
 
 
 def test_suggest_alternatives_does_not_rerun_pattern_or_guardian():

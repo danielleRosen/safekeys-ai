@@ -49,6 +49,15 @@ def _should_escalate(pattern_severity: Severity, prior_lows: int) -> bool:
     return pattern_severity is Severity.LOW and prior_lows >= ESCALATION_LOW_COUNT - 1
 
 
+def _copilot_if_needed(
+    texts: list[str], assessment: PatternAssessment, existing: list[str]
+) -> list[str]:
+    """Reuse graph Co-Pilot output when present so escalation does not call the model twice."""
+    if len(existing) == 3:
+        return list(existing)
+    return suggest_alternatives(texts, assessment)
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -90,7 +99,7 @@ def create_app(
         emergency = result.emergency
         hotlines = list(result.hotlines)
         if _should_escalate(pattern_severity, store.low_outcomes_within(payload.conversation_id, moment)):
-            suggestions = suggest_alternatives(texts, assessment)
+            suggestions = _copilot_if_needed(texts, assessment, suggestions)
             escalation = True
             severity = Severity.MEDIUM
             emergency = False
@@ -108,7 +117,7 @@ def create_app(
             )
             stored = True
             if _should_escalate(pattern_severity, prior_lows) and not escalation:
-                suggestions = suggest_alternatives(texts, assessment)
+                suggestions = _copilot_if_needed(texts, assessment, suggestions)
                 escalation = True
                 severity = Severity.MEDIUM
                 emergency = False

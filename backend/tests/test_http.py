@@ -97,7 +97,21 @@ def test_high_message_sets_emergency_and_anonymous_telemetry():
 
 
 def test_three_lows_within_ten_minutes_escalate():
-    _install(lambda text: (0.2, ThreatCategory.BULLYING))
+    copilot_calls = {"n": 0}
+
+    def pattern(messages: list[str]) -> PatternAssessment:
+        return PatternAssessment(
+            severity=Severity.LOW, risk_score=0.2, threat_category=ThreatCategory.BULLYING
+        )
+
+    def copilot(messages: list[str], assessment: PatternAssessment) -> list[str]:
+        copilot_calls["n"] += 1
+        return ["אפשר לדבר על זה?", "בוא נעצור רגע", "אני פה אם תרצה"]
+
+    def guardian(messages: list[str], assessment: PatternAssessment) -> GuardianAlert:
+        return GuardianAlert(emergency=True, hotlines=list(HOTLINES))
+
+    configure_runners(pattern, copilot, guardian)
     clock = Clock(T0)
     client, _memory = _client(clock)
     with client:
@@ -116,6 +130,7 @@ def test_three_lows_within_ten_minutes_escalate():
     assert len(body["suggested_responses"]) == 3
     assert body["emergency"] is False
     assert telemetry.json()["timeline"][-1]["escalation"] is True
+    assert copilot_calls["n"] == 1
 
 
 def test_reset_clears_conversation_context():
